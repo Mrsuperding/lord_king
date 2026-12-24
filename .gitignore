@@ -1,0 +1,6 @@
+.ai/
+.venv/
+__pycache__/
+.pytest_cache/
+models/
+.relay/
