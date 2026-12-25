@@ -1,4 +1,4 @@
-"""观察构建：只暴露 AI 可观测状态（受视野限制），输出扁平 float 向量。"""
+"""观察构建 v2：新增技能冷却/二段窗口/强化普攻/惩戒/闪现/装备/控制状态。"""
 from __future__ import annotations
 
 from typing import Any
@@ -11,21 +11,27 @@ from engine.vision_engine import VisionEngine
 from engine.map_engine import GameMap
 
 # 观察向量布局（固定长度）：
-# self: 12  [x, y, hp, mana, level, gold, kills, deaths, attack_cd, stunned, in_bush, alive]
-# per-enemy-hero (2): 6*2 [visible, x, y, hp, last_seen_x, last_seen_y]（不可见时 x/y=0）
-# per-ally (0 第一版单英雄)
-# monsters (8 camps): 8*3 [alive, dx, dy, hp_ratio]
-# towers (6): 6*3 [alive, dx, dy, hp_ratio]
-# bases (2): 2*3 [alive, dx, dy, hp_ratio]
-# minions (最近 6): 6*3 [visible, dx, dy, hp_ratio]
+# self: 20  [x, y, hp, mana, level, gold, attack_cd, disabled, in_bush, alive,
+#            skill1_cd, skill2_cd, ult_cd, skill1_window, enhanced_basic,
+#            smite_cd, flash_cd, basic_count, jungle_stacks, n_items]
+# per-enemy-hero (2): 6*2 [visible, x, y, hp, last_seen_x, last_seen_y]
+# monsters (8): 8*4 [alive, dx, dy, hp_ratio]
+# towers (6): 6*4 [alive, dx, dy, hp_ratio]
+# bases (2): 2*4 [alive, dx, dy, hp_ratio]
+# minions (最近 6): 6*4 [敌我, dx, dy, hp_ratio]
 # global: 3 [game_time_norm, team_gold_diff, team_kills_diff]
 N_ENEMY_HEROES = 2
 N_MONSTERS = 8
 N_TOWERS = 6
 N_BASES = 2
 N_MINIONS = 6
-OBS_DIM = 12 + N_ENEMY_HEROES * 6 + N_MONSTERS * 4 + N_TOWERS * 4 \
+SELF_DIM = 20
+OBS_DIM = SELF_DIM + N_ENEMY_HEROES * 6 + N_MONSTERS * 4 + N_TOWERS * 4 \
     + N_BASES * 4 + N_MINIONS * 4 + 3
+
+
+def _norm_cd(v: float, max_v: float) -> float:
+    return min(1.0, v / max_v) if max_v > 0 else 0.0
 
 
 def build_observation(state: GameState, hero: Hero, vision: VisionEngine,
@@ -34,14 +40,28 @@ def build_observation(state: GameState, hero: Hero, vision: VisionEngine,
     w, h = game_map.width, game_map.height
     i = 0
     # self
-    obs[i:i + 12] = [hero.x / w, hero.y / h, hero.hp / hero.max_hp,
-                     hero.mana / max(1.0, hero.max_mana), hero.level / 15.0,
-                     min(hero.gold, 10000) / 10000, hero.kills, hero.deaths,
-                     hero.attack_cd, 1.0 if hero.stunned else 0.0,
-                     1.0 if game_map.in_bush(hero.x, hero.y) else 0.0,
-                     1.0 if hero.alive else 0.0]
-    i += 12
-    # enemy heroes（含不可见的 last_seen）
+    obs[i:i + SELF_DIM] = [
+        hero.x / w, hero.y / h, hero.hp / hero.max_hp,
+        hero.mana / max(1.0, hero.max_mana), hero.level / 15.0,
+        min(hero.gold, 10000) / 10000,
+        _norm_cd(hero.attack_cd, 1.0),
+        1.0 if hero.disabled else 0.0,
+        1.0 if game_map.in_bush(hero.x, hero.y) else 0.0,
+        1.0 if hero.alive else 0.0,
+        _norm_cd(hero.skill_state.get("skill1", {}).get("cd", 0.0), 8.0),
+        _norm_cd(hero.skill_state.get("skill2", {}).get("cd", 0.0), 6.0),
+        _norm_cd(hero.skill_state.get("ultimate", {}).get("cd", 0.0), 30.0),
+        _norm_cd(hero.skill1_window, 5.0),
+        1.0 if (hero.enhanced_basic is not None
+                and state.game_time <= hero.enhanced_basic["until"]) else 0.0,
+        _norm_cd(hero.smite_cd, 30.0),
+        _norm_cd(hero.flash_cd, 120.0),
+        hero.basic_attack_count / 4.0,
+        hero.jungle_stacks / 25.0,
+        len(hero.inventory) / 6.0,
+    ]
+    i += SELF_DIM
+    # enemy heroes
     enemies = [e for e in state.heroes if e.team != hero.team]
     for e in enemies[:N_ENEMY_HEROES]:
         in_bush = game_map.in_bush(e.x, e.y)
@@ -69,7 +89,7 @@ def build_observation(state: GameState, hero: Hero, vision: VisionEngine,
         obs[i:i + 4] = [1.0 if b.alive else 0.0, (b.x - hero.x) / w,
                         (b.y - hero.y) / h, b.hp / b.max_hp]
         i += 4
-    # minions（最近的 6 个，区分敌我：敌=1 己=-1）
+    # minions
     minions = sorted(state.minions,
                      key=lambda m: dist(hero.x, hero.y, m.x, m.y))[:N_MINIONS]
     for m in minions:
@@ -110,7 +130,12 @@ def observation_dict(state: GameState, hero: Hero, vision: VisionEngine,
     return {
         "self": {"hero": hero.hero_id, "x": hero.x, "y": hero.y, "hp": hero.hp,
                  "mana": hero.mana, "level": hero.level, "gold": hero.gold,
-                 "alive": hero.alive},
+                 "alive": hero.alive, "skill_cds": {
+                     k: v.get("cd", 0.0) for k, v in hero.skill_state.items()},
+                 "smite_cd": hero.smite_cd, "flash_cd": hero.flash_cd,
+                 "enhanced_basic": hero.enhanced_basic is not None,
+                 "skill1_window": hero.skill1_window,
+                 "items": list(hero.inventory)},
         "enemies": enemies,
         "jungle_monsters": [{"camp": m.camp_id, "alive": m.alive, "x": m.x,
                              "y": m.y, "hp": m.hp} for m in state.monsters],

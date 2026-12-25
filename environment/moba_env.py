@@ -9,7 +9,7 @@ from gymnasium import spaces
 
 from engine.game_engine import GameEngine
 from engine.game_state import GameState
-from environment.action_space import N_ACTIONS, decode_action
+from environment.action_space import N_ACTIONS, decode_action, BUILD_ORDER
 from environment.observation import OBS_DIM, build_observation, observation_dict
 from environment.reward import RewardCalculator
 from entities import dist
@@ -64,11 +64,15 @@ class MobaEnv(gym.Env):
         if isinstance(action, dict):
             act = action
         else:
-            act = decode_action(int(action), hero.x, hero.y,
-                                eng.map.width, eng.map.height)
+            act = decode_action(int(action), hero, eng.map.width,
+                                eng.map.height, eng)
+        # 填充 None 的目标/物品
         if act.get("type") == "skill" and act.get("target") is None:
-            tgt = self._skill_target(hero, eng)
-            act["target"] = tgt
+            act["target"] = self._skill_target(hero, eng)
+        if act.get("type") == "flash" and act.get("target") is None:
+            act["target"] = self._skill_target(hero, eng)
+        if act.get("type") == "buy" and act.get("item") is None:
+            act["item"] = self._next_buy_item(hero)
 
         # 敌方 AI 动作
         enemy_action = None
@@ -78,7 +82,7 @@ class MobaEnv(gym.Env):
         events = eng.step(act, enemy_action)
 
         # 无效移动惩罚：move 类动作但位置几乎没变（被墙/死亡/眩晕）
-        if act.get("type") == "move" and hero.alive and not hero.stunned:
+        if act.get("type") == "move" and hero.alive and not hero.disabled:
             moved = dist(hero.x, hero.y, *self._last_pos)
             if moved < 0.05:
                 events = list(events) + [{"type": "invalid_move"}]
@@ -130,6 +134,13 @@ class MobaEnv(gym.Env):
     def get_obs_dict(self) -> dict:
         eng = self._engine
         return observation_dict(eng.state, eng.player, eng.vision, eng.map)
+
+    def _next_buy_item(self, hero) -> str | None:
+        """按预设出装顺序返回下一件可购买的装备。"""
+        for iid in BUILD_ORDER:
+            if iid not in hero.inventory:
+                return iid
+        return None
 
     def _skill_target(self, hero, eng) -> tuple[float, float]:
         # 最近可见敌人

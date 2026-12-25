@@ -1,4 +1,8 @@
-"""游戏引擎：驱动整局模拟，与渲染完全解耦。"""
+"""游戏引擎 v2：驱动整局模拟，与渲染完全解耦。
+
+新增：技能等级加点、大招 tick、强化普攻窗口、惩戒/闪现、装备购买、
+打野刀层数、被动攻速 buff 计时。
+"""
 from __future__ import annotations
 
 import json
@@ -6,7 +10,7 @@ import random
 from pathlib import Path
 from typing import Any
 
-from entities import Hero, Monster, Minion, Tower, Base, dist
+from entities import Hero, Monster, Minion, Tower, Base, dist, apply_control
 from engine.map_engine import GameMap
 from engine.game_state import GameState
 from engine.combat_engine import CombatEngine
@@ -32,7 +36,8 @@ class GameEngine:
         self.rules = _load("game_rules.json")
         self.heroes_cfg = _load("heroes.json")
         self.monsters_cfg = _load("monsters.json")
-        self.combat = CombatEngine(self.rules)
+        self.items_cfg = _load("items.json") if (CONFIG_DIR / "items.json").exists() else {}
+        self.combat = CombatEngine(self.rules, rng=self.rng)
         self.economy = EconomyEngine(self.rules)
         self.vision = VisionEngine(self.map, self.rules["vision"])
         self.pathfinder = PathFinder(self.map)
@@ -43,19 +48,16 @@ class GameEngine:
     # ---------- 初始化 ----------
     def _setup(self) -> None:
         st = self.state
-        # 基地
         for side, cfg in (("blue", self.map.blue_base_cfg),
                           ("red", self.map.red_base_cfg)):
             st.bases.append(Base(x=cfg["x"], y=cfg["y"], radius=cfg["radius"],
                                  hp=cfg["hp"], max_hp=cfg["hp"], team=side,
                                  base_id=f"{side}_base"))
-        # 防御塔
         for i, t in enumerate(self.map.towers_cfg):
             st.towers.append(Tower(x=t["x"], y=t["y"], radius=t["radius"],
                                    hp=t["hp"], max_hp=t["hp"], team=t["team"],
                                    tower_id=f"{t['team']}_tower_{i}", lane=t["lane"],
                                    attack=t["attack"], range=t["range"]))
-        # 野怪
         for c in self.map.jungle_camps:
             m_cfg = self.monsters_cfg[c["monster"]]
             st.monsters.append(Monster(
@@ -67,7 +69,6 @@ class GameEngine:
                 monster_type=c["monster"], gold=m_cfg["gold"], xp=m_cfg["xp"],
                 respawn_time=m_cfg["respawn"], aggro_range=m_cfg["aggro_range"],
                 home_x=c["x"], home_y=c["y"]))
-        # 英雄：蓝方韩信（受控），红方敌方英雄
         self._spawn_hero("hanxin", "blue", 15, 15)
         self._spawn_hero("hanxin", "red", 85, 85)
 
@@ -78,9 +79,11 @@ class GameEngine:
                  team=team, attack=b["attack"], attack_range=b["attack_range"],
                  attack_interval=b["attack_interval"], move_speed=b["move_speed"],
                  hero_id=f"{team}_{hero_id}", mana=b["mana"], max_mana=b["mana"],
-                 gold=self.rules["hero"]["start_gold"], config=cfg)
+                 gold=self.rules["hero"]["start_gold"], config=cfg,
+                 armor=b.get("armor", 0.0), mr=b.get("mr", 0.0))
         for sk, skc in cfg["skills"].items():
-            h.skill_state[sk] = {"cd": 0.0, "charges": skc.get("charges", 1)}
+            h.skill_state[sk] = {"cd": 0.0}
+            h.skill_levels[sk] = 1  # MVP：初始 1 级，升级自动加点
         self.state.heroes.append(h)
         return h
 
@@ -91,7 +94,6 @@ class GameEngine:
     # ---------- 主循环 ----------
     def step(self, player_action: dict[str, Any],
              enemy_action: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        """推进一个 tick。action 结构见 environment/action_space.py。"""
         st = self.state
         dt = st.tick
         st.events = []
@@ -105,12 +107,11 @@ class GameEngine:
         self._update_monsters(dt)
         self._update_minions(dt)
         self._update_towers(dt)
-        self._update_projectile_free_combat(dt)
         self._spawn_minions(dt)
         self._check_victory()
         return st.events
 
-    # ---------- 玩家动作 ----------
+    # ---------- 动作 ----------
     def _apply_player_action(self, action: dict[str, Any]) -> None:
         self._apply_hero_action(self.player, action)
 
@@ -118,6 +119,7 @@ class GameEngine:
         if not hero.alive:
             return
         kind = action.get("type", "wait")
+        gt = self.state.game_time
         if kind == "move":
             tx, ty = action.get("target", (hero.x, hero.y))
             hero.move_towards(tx, ty, self.state.tick)
@@ -127,25 +129,40 @@ class GameEngine:
             if target is not None:
                 if not hero.in_attack_range(target.x, target.y):
                     hero.move_towards(target.x, target.y, self.state.tick)
-                hero.try_attack(target, 0.0)
+                events = self.combat.basic_attack(hero, target, gt)
+                for ev in events:
+                    self.state.push_event(ev)
                 if not target.alive:
                     self._on_kill(hero, target)
         elif kind == "skill":
             self._cast(hero, action.get("skill", ""),
                        action.get("target", (hero.x, hero.y)))
+        elif kind == "smite":
+            target = self._find_target(hero, action.get("target_id"),
+                                       action.get("target_kind", "monster"))
+            for ev in self.combat.smite(hero, target):
+                self.state.push_event(ev)
+            if target is not None and not target.alive:
+                self._on_kill(hero, target)
+        elif kind == "flash":
+            tx, ty = action.get("target", (hero.x, hero.y))
+            for ev in self.combat.flash(hero, tx, ty):
+                self.state.push_event(ev)
+        elif kind == "buy":
+            self._buy_item(hero, action.get("item", ""))
         elif kind == "retreat":
             base = next(b for b in self.state.bases if b.team == hero.team)
             hero.move_towards(base.x, base.y, self.state.tick)
-        # wait: 无操作
 
     def _cast(self, hero: Hero, skill: str, target: tuple[float, float]) -> None:
         if skill not in hero.config["skills"]:
             return
+        # 二技能强化普攻窗口用 game_time
         enemies = self._enemies_of_hero(hero)
-        events = self.combat.cast_skill(hero, skill, target[0], target[1], enemies)
+        events = self.combat.cast_skill(hero, skill, target[0], target[1],
+                                        enemies, self.state.game_time)
         for ev in events:
             self.state.push_event(ev)
-        # 技能击杀结算
         for e in enemies:
             if not e.alive:
                 self._on_kill(hero, e)
@@ -169,7 +186,6 @@ class GameEngine:
                 if _eid(e) == target_id and e.alive and e.team != hero.team:
                     return e
             return None
-        # 按类型过滤
         if target_kind:
             kind_map = {"hero": Hero, "monster": Monster, "minion": Minion,
                         "tower": Tower, "base": Base}
@@ -181,25 +197,95 @@ class GameEngine:
             return None
         return min(enemies, key=lambda e: dist(hero.x, hero.y, e.x, e.y))
 
+    # ---------- 装备 ----------
+    def _buy_item(self, hero: Hero, item_id: str) -> None:
+        if item_id not in self.items_cfg:
+            self.state.push_event({"type": "buy_fail", "hero": hero.hero_id,
+                                   "item": item_id, "reason": "unknown"})
+            return
+        item = self.items_cfg[item_id]
+        price = item.get("total_price", item.get("price", 0))
+        if hero.gold < price:
+            self.state.push_event({"type": "buy_fail", "hero": hero.hero_id,
+                                   "item": item_id, "reason": "gold"})
+            return
+        if len(hero.inventory) >= 6:
+            self.state.push_event({"type": "buy_fail", "hero": hero.hero_id,
+                                   "item": item_id, "reason": "slots"})
+            return
+        hero.gold -= price
+        hero.inventory.append(item_id)
+        self._recalc_stats(hero)
+        self.state.push_event({"type": "buy_item", "hero": hero.hero_id,
+                               "item": item_id})
+
+    def _recalc_stats(self, hero: Hero) -> None:
+        """聚合装备属性（含打野刀层数）。"""
+        s: dict[str, float] = {}
+        for iid in hero.inventory:
+            for k, v in self.items_cfg[iid].get("stats", {}).items():
+                s[k] = s.get(k, 0.0) + v
+        # 打野刀层数加成
+        has_jungle = any(self.items_cfg[i].get("category") == "jungle"
+                         for i in hero.inventory)
+        if has_jungle:
+            s["attack"] = s.get("attack", 0.0) + 3.0 * hero.jungle_stacks
+            s["cdr"] = s.get("cdr", 0.0) + 0.002 * hero.jungle_stacks
+        hero.bonus_ad = s.get("attack", 0.0)
+        hero.attack_speed = min(2.0, s.get("attack_speed", 0.0))
+        hero.crit_rate = min(1.0, s.get("crit_rate", 0.0))
+        hero.cdr = min(0.40, s.get("cdr", 0.0))
+        hero.lifesteal = min(1.0, s.get("lifesteal", 0.0))
+        hero.spell_lifesteal = min(0.78, s.get("spell_lifesteal", 0.0))
+        hero.armor_pen_flat = s.get("armor_pen_flat", 0.0)
+        hero.armor_pen_pct = s.get("armor_pen_pct", 0.0)
+        hero.tenacity = min(0.6, s.get("tenacity", 0.0))
+        # 生命上限
+        hp_bonus = s.get("hp", 0.0)
+        base_max = self._base_max_hp(hero)
+        new_max = base_max + hp_bonus
+        hero.hp += max(0.0, new_max - hero.max_hp)
+        hero.max_hp = new_max
+        hero.move_speed = hero.config["base"]["move_speed"] \
+            + hero.config["growth"]["move_speed"] * (hero.level - 1) \
+            + s.get("move_speed_flat", 0.0)
+
+    def _base_max_hp(self, hero: Hero) -> float:
+        b = hero.config["base"]
+        g = hero.config["growth"]
+        return b["hp"] + g["hp"] * (hero.level - 1)
+
     # ---------- 更新 ----------
     def _update_heroes(self, dt: float) -> None:
         for h in self.state.heroes:
-            # 冷却/控制/增益计时
             h.attack_cd = max(0.0, h.attack_cd - dt)
+            h.smite_cd = max(0.0, h.smite_cd - dt)
+            h.flash_cd = max(0.0, h.flash_cd - dt)
+            # 技能冷却
             for sk, st_ in h.skill_state.items():
-                cfg = h.config["skills"][sk]
-                max_charges = cfg.get("charges", 1)
-                if st_.get("charges", 1) < max_charges:
-                    st_["cd"] = max(0.0, st_.get("cd", 0.0) - dt)
-                    if st_["cd"] <= 0:
-                        st_["charges"] = min(max_charges, st_.get("charges", 0) + 1)
-                        st_["cd"] = cfg.get("charge_regen", cfg["cooldown"])
-                else:
-                    st_["cd"] = 0.0
+                st_["cd"] = max(0.0, st_.get("cd", 0.0) - dt)
+            # 一技能二段窗口
+            if h.skill1_window > 0:
+                h.skill1_window -= dt
+                if h.skill1_window <= 0:
+                    h.skill1_window = 0.0
+                    # 窗口过期未放二段 → 进入冷却
+                    h.skill_state["skill1"]["cd"] = \
+                        h.config["skills"]["skill1"]["levels"]["cooldown"][
+                            h.skill_levels.get("skill1", 1) - 1]
+            # 大招 tick
+            if h.pending_ult is not None:
+                for ev in self.combat.tick_ultimate(h, self._enemies_of_hero(h), dt):
+                    self.state.push_event(ev)
+                for e in self._enemies_of_hero(h):
+                    if not e.alive:
+                        self._on_kill(h, e)
+            # 控制计时
             for k in list(h.control):
                 h.control[k] = max(0.0, h.control[k] - dt)
                 if h.control[k] <= 0:
                     del h.control[k]
+            # buff 计时
             for k in list(h.buffs):
                 v, t = h.buffs[k]
                 t -= dt
@@ -207,6 +293,10 @@ class GameEngine:
                     del h.buffs[k]
                 else:
                     h.buffs[k] = (v, t)
+            # 被动攻速 buff 计时
+            pct, until = h.attack_speed_buff
+            if until > 0:
+                h.attack_speed_buff = (pct, until - dt)
             # 回复
             if h.alive:
                 b = h.config["base"]
@@ -217,7 +307,6 @@ class GameEngine:
                 h.respawn_timer -= dt
                 if h.respawn_timer <= 0:
                     self._respawn(h)
-            # 视野记录
             self._update_last_seen(h)
 
     def _respawn(self, hero: Hero) -> None:
@@ -227,6 +316,9 @@ class GameEngine:
         hero.mana = hero.max_mana
         hero.x, hero.y = base.x, base.y
         hero.control.clear()
+        hero.pending_ult = None
+        hero.immune_to_control = False
+        hero.damage_reduction = 0.0
         self.state.push_event({"type": "respawn", "hero": hero.hero_id})
 
     def _update_last_seen(self, hero: Hero) -> None:
@@ -249,7 +341,10 @@ class GameEngine:
                                                "camp": m.camp_id})
                 continue
             m.attack_cd = max(0.0, m.attack_cd - dt)
-            # 仇恨：攻击范围内最近英雄
+            for k in list(m.control):
+                m.control[k] = max(0.0, m.control[k] - dt)
+                if m.control[k] <= 0:
+                    del m.control[k]
             target = None
             for h in self.state.heroes:
                 if h.alive and dist(m.x, m.y, h.x, h.y) <= m.aggro_range:
@@ -257,7 +352,7 @@ class GameEngine:
                         target = h
             if target is not None:
                 if m.in_attack_range(target.x, target.y):
-                    if m.attack_cd <= 0:
+                    if m.attack_cd <= 0 and not m.disabled:
                         m.attack_cd = m.attack_interval
                         target.take_damage(m.attack)
                         self.state.push_event({"type": "monster_attack",
@@ -269,7 +364,6 @@ class GameEngine:
                 else:
                     m.move_towards(target.x, target.y, dt)
             else:
-                # 回营地
                 if dist(m.x, m.y, m.home_x, m.home_y) > 0.5:
                     m.move_towards(m.home_x, m.home_y, dt)
 
@@ -279,7 +373,10 @@ class GameEngine:
             if not mi.alive:
                 continue
             mi.attack_cd = max(0.0, mi.attack_cd - dt)
-            # 目标优先级：敌方小兵/英雄/塔
+            for k in list(mi.control):
+                mi.control[k] = max(0.0, mi.control[k] - dt)
+                if mi.control[k] <= 0:
+                    del mi.control[k]
             enemies = [e for e in st.minions if e.team != mi.team and e.alive]
             enemies += [h for h in st.heroes if h.team != mi.team and h.alive]
             enemies += [t for t in st.towers if t.team != mi.team and t.alive]
@@ -288,7 +385,7 @@ class GameEngine:
             if enemies:
                 target = min(enemies, key=lambda e: dist(mi.x, mi.y, e.x, e.y))
             if target is not None and mi.in_attack_range(target.x, target.y):
-                if mi.attack_cd <= 0:
+                if mi.attack_cd <= 0 and not mi.disabled:
                     mi.attack_cd = mi.attack_interval
                     target.take_damage(mi.attack)
                     if not target.alive:
@@ -299,7 +396,6 @@ class GameEngine:
                         elif isinstance(target, Base):
                             self._on_base_destroyed(target, None)
             else:
-                # 沿路推进
                 wps = self.map.lane_waypoints(mi.lane)
                 if mi.team == "red":
                     wps = list(reversed(wps))
@@ -315,7 +411,6 @@ class GameEngine:
             if not t.alive:
                 continue
             t.attack_cd = max(0.0, t.attack_cd - dt)
-            # 优先小兵，其次英雄
             targets = [m for m in self.state.minions if m.team != t.team and m.alive
                        and dist(t.x, t.y, m.x, m.y) <= t.range]
             if not targets:
@@ -332,12 +427,6 @@ class GameEngine:
                     if not tgt.alive:
                         if isinstance(tgt, Hero):
                             self._on_hero_death(tgt, None)
-                        elif isinstance(tgt, Minion):
-                            pass
-
-    def _update_projectile_free_combat(self, dt: float) -> None:
-        # MVP：普攻即时结算，弹道仅用于可视化扩展。此处保留接口。
-        pass
 
     def _spawn_minions(self, dt: float) -> None:
         st = self.state
@@ -356,7 +445,6 @@ class GameEngine:
                 wps = self.map.lane_waypoints(lane)
                 if team == "red":
                     wps = list(reversed(wps))
-                start = wps[0] if team == "blue" else wps[0]
                 for _ in range(mcfg["spawn_count"]):
                     st.minions.append(Minion(
                         x=base.x, y=base.y, radius=mcfg["radius"], hp=mcfg["hp"],
@@ -373,7 +461,12 @@ class GameEngine:
         elif isinstance(victim, Monster):
             victim.respawn_timer = victim.respawn_time
             self.economy.grant_monster(killer, victim.gold, victim.xp)
-            # 增益
+            # 打野刀层数
+            has_jungle = any(self.items_cfg[i].get("category") == "jungle"
+                             for i in killer.inventory)
+            if has_jungle and killer.jungle_stacks < 25:
+                killer.jungle_stacks += 1
+                self._recalc_stats(killer)
             m_cfg = self.monsters_cfg[victim.monster_type]
             if "buff" in m_cfg:
                 killer.buffs["attack_pct"] = (m_cfg["buff"]["attack_pct"],
@@ -419,7 +512,6 @@ class GameEngine:
     def _check_victory(self) -> None:
         st = self.state
         if st.winner is None and st.game_time >= self.rules["max_game_time"] - 1e-6:
-            # 超时：按剩余基地血量/击杀数判定
             blue_score = sum(h.kills for h in st.heroes if h.team == "blue") * 100 \
                 + sum(b.hp for b in st.bases if b.team == "blue")
             red_score = sum(h.kills for h in st.heroes if h.team == "red") * 100 \

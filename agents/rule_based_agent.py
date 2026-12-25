@@ -49,10 +49,13 @@ class RuleBasedAgent:
                     if d <= hero.attack_range:
                         return {"type": "attack", "target_id": e.hero_id}
                     return {"type": "move", "target": (e.x, e.y)}
-        # 3. 攻击范围内野怪
+        # 3. 攻击范围内野怪；惩戒可用且野怪残血时优先惩戒
         in_range = [m for m in eng.state.monsters if m.alive
                     and dist(hero.x, hero.y, m.x, m.y) <= hero.attack_range + 1]
         if in_range:
+            target = min(in_range, key=lambda m: m.hp)
+            if eng.combat.can_smite(hero) and target.hp <= 1500:
+                return {"type": "smite", "target_id": target.camp_id}
             return {"type": "attack", "target_kind": "monster"}
         # 4. 前往最近野怪
         alive = [m for m in eng.state.monsters if m.alive]
