@@ -21,6 +21,23 @@ class RuleBasedAgent:
         self.rng = random.Random(seed)
         self.low_hp_ratio = low_hp_ratio
 
+    def _next_item(self, eng, hero) -> str | None:
+        """按预设出装顺序返回下一件买得起的装备。"""
+        from environment.action_space import BUILD_ORDER
+        for iid in BUILD_ORDER:
+            if iid in hero.inventory:
+                continue
+            item = eng.items_cfg.get(iid, {})
+            price = item.get("price", item.get("total_price", 0))
+            # 合成件需先有小件
+            recipe = item.get("recipe", [])
+            if recipe and any(c not in hero.inventory for c in recipe):
+                continue
+            if hero.gold >= price:
+                return iid
+            return None  # 攒钱买下一件
+        return None
+
     def reset(self) -> None:
         pass
 
@@ -29,6 +46,16 @@ class RuleBasedAgent:
         hero = eng.player
         if not hero.alive:
             return {"type": "wait"}
+        # 0. 有技能点先加点
+        if hero.skill_points > 0:
+            return {"type": "upgrade_skill", "skill": None}
+        # 0.5 金币够下一件装备且在基地附近 → 购买
+        next_item = self._next_item(eng, hero)
+        if next_item is not None:
+            base = next(b for b in eng.state.bases if b.team == hero.team)
+            if dist(hero.x, hero.y, base.x, base.y) < 5.0:
+                return {"type": "buy", "item": next_item}
+            return {"type": "retreat"}
         # 1. 低血撤退
         if hero.hp / hero.max_hp < self.low_hp_ratio:
             return {"type": "retreat"}

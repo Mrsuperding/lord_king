@@ -18,6 +18,8 @@ ACTIONS: dict[int, str] = {
     10: "smite",      # 惩戒：最近野怪
     11: "flash",      # 闪现：朝最近敌人/敌方基地
     12: "buy",        # 购买：按预设出装顺序
+    13: "execute",    # 终结：最近敌方英雄
+    14: "upgrade_skill",  # 加点：主一副二
 }
 
 N_ACTIONS = len(ACTIONS)
@@ -57,4 +59,8 @@ def decode_action(action: int, hero, map_w: float, map_h: float,
         return {"type": "flash", "target": None}
     if name == "buy":
         return {"type": "buy", "item": None}  # 由 env 填充
+    if name == "execute":
+        return {"type": "execute", "target_kind": "hero"}
+    if name == "upgrade_skill":
+        return {"type": "upgrade_skill", "skill": None}  # 由 env 填充
     return {"type": "wait"}

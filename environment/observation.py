@@ -11,9 +11,10 @@ from engine.vision_engine import VisionEngine
 from engine.map_engine import GameMap
 
 # 观察向量布局（固定长度）：
-# self: 20  [x, y, hp, mana, level, gold, attack_cd, disabled, in_bush, alive,
+# self: 24  [x, y, hp, mana, level, gold, attack_cd, disabled, in_bush, alive,
 #            skill1_cd, skill2_cd, ult_cd, skill1_window, enhanced_basic,
-#            smite_cd, flash_cd, basic_count, jungle_stacks, n_items]
+#            smite_cd, flash_cd, basic_count, jungle_stacks, n_items,
+#            execute_cd, guard_immune, revive_charges, skill_points]
 # per-enemy-hero (2): 6*2 [visible, x, y, hp, last_seen_x, last_seen_y]
 # monsters (8): 8*4 [alive, dx, dy, hp_ratio]
 # towers (6): 6*4 [alive, dx, dy, hp_ratio]
@@ -25,7 +26,7 @@ N_MONSTERS = 8
 N_TOWERS = 6
 N_BASES = 2
 N_MINIONS = 6
-SELF_DIM = 20
+SELF_DIM = 24
 OBS_DIM = SELF_DIM + N_ENEMY_HEROES * 6 + N_MONSTERS * 4 + N_TOWERS * 4 \
     + N_BASES * 4 + N_MINIONS * 4 + 3
 
@@ -59,6 +60,10 @@ def build_observation(state: GameState, hero: Hero, vision: VisionEngine,
         hero.basic_attack_count / 4.0,
         hero.jungle_stacks / 25.0,
         len(hero.inventory) / 6.0,
+        _norm_cd(hero.execute_cd, 60.0),
+        _norm_cd(hero.guard_immune, 1.0),
+        hero.revive_charges / 2.0,
+        min(1.0, hero.skill_points / 2.0),
     ]
     i += SELF_DIM
     # enemy heroes

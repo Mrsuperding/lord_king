@@ -37,7 +37,10 @@ class GameEngine:
         self.heroes_cfg = _load("heroes.json")
         self.monsters_cfg = _load("monsters.json")
         self.items_cfg = _load("items.json") if (CONFIG_DIR / "items.json").exists() else {}
-        self.combat = CombatEngine(self.rules, rng=self.rng)
+        self.summoners_cfg = _load("summoners.json") if (CONFIG_DIR / "summoners.json").exists() else {}
+        self.combat = CombatEngine(self.rules, rng=self.rng,
+                                   items_cfg=self.items_cfg,
+                                   summoners_cfg=self.summoners_cfg)
         self.economy = EconomyEngine(self.rules)
         self.vision = VisionEngine(self.map, self.rules["vision"])
         self.pathfinder = PathFinder(self.map)
@@ -98,6 +101,7 @@ class GameEngine:
         dt = st.tick
         st.events = []
         st.game_time += dt
+        self.combat._game_time = st.game_time
 
         self._apply_player_action(player_action)
         if enemy_action is not None:
@@ -144,12 +148,23 @@ class GameEngine:
                 self.state.push_event(ev)
             if target is not None and not target.alive:
                 self._on_kill(hero, target)
+        elif kind == "execute":
+            target = self._find_target(hero, action.get("target_id"),
+                                       action.get("target_kind", "hero"))
+            for ev in self.combat.execute(hero, target):
+                self.state.push_event(ev)
+            if target is not None and not target.alive:
+                self._on_kill(hero, target)
         elif kind == "flash":
             tx, ty = action.get("target", (hero.x, hero.y))
             for ev in self.combat.flash(hero, tx, ty):
                 self.state.push_event(ev)
         elif kind == "buy":
             self._buy_item(hero, action.get("item", ""))
+        elif kind == "sell":
+            self._sell_item(hero, action.get("item", ""))
+        elif kind == "upgrade_skill":
+            self._upgrade_skill(hero, action.get("skill", ""))
         elif kind == "retreat":
             base = next(b for b in self.state.bases if b.team == hero.team)
             hero.move_towards(base.x, base.y, self.state.tick)
@@ -204,27 +219,108 @@ class GameEngine:
                                    "item": item_id, "reason": "unknown"})
             return
         item = self.items_cfg[item_id]
-        price = item.get("total_price", item.get("price", 0))
+        # 合成树：需要先有 recipe 中的小件（购买时自动折算差价）
+        price = item.get("price", item.get("total_price", 0))
+        recipe = item.get("recipe", [])
+        for comp in recipe:
+            if comp not in hero.inventory:
+                self.state.push_event({"type": "buy_fail", "hero": hero.hero_id,
+                                       "item": item_id, "reason": "recipe"})
+                return
         if hero.gold < price:
             self.state.push_event({"type": "buy_fail", "hero": hero.hero_id,
                                    "item": item_id, "reason": "gold"})
             return
-        if len(hero.inventory) >= 6:
+        if len(hero.inventory) >= 6 + len(recipe):
             self.state.push_event({"type": "buy_fail", "hero": hero.hero_id,
                                    "item": item_id, "reason": "slots"})
             return
         hero.gold -= price
+        # 合成：消耗小件
+        for comp in recipe:
+            hero.inventory.remove(comp)
         hero.inventory.append(item_id)
+        # 复活甲次数
+        rebirth = next((p for p in item.get("passives", [])
+                        if p["id"] == "rebirth"), None)
+        if rebirth:
+            hero.revive_charges = rebirth["max_charges"]
         self._recalc_stats(hero)
         self.state.push_event({"type": "buy_item", "hero": hero.hero_id,
                                "item": item_id})
 
+    def _sell_item(self, hero: Hero, item_id: str) -> None:
+        """出售：返还 70% 总价。"""
+        if item_id not in hero.inventory:
+            self.state.push_event({"type": "sell_fail", "hero": hero.hero_id,
+                                   "item": item_id})
+            return
+        item = self.items_cfg[item_id]
+        hero.inventory.remove(item_id)
+        hero.gold += item.get("total_price", 0) * 0.7
+        if item_id == "sage_shield":
+            hero.revive_charges = 0
+        self._recalc_stats(hero)
+        self.state.push_event({"type": "sell_item", "hero": hero.hero_id,
+                               "item": item_id})
+
+    # ---------- 技能加点 ----------
+    def _upgrade_skill(self, hero: Hero, skill: str) -> None:
+        if skill not in hero.config["skills"]:
+            return
+        cfg = hero.config["skills"][skill]
+        lvl = hero.skill_levels.get(skill, 0)
+        if lvl >= cfg["max_level"] or hero.skill_points <= 0:
+            self.state.push_event({"type": "upgrade_fail", "hero": hero.hero_id,
+                                   "skill": skill})
+            return
+        hero.skill_points -= 1
+        hero.skill_levels[skill] = lvl + 1
+        self.state.push_event({"type": "upgrade_skill", "hero": hero.hero_id,
+                               "skill": skill, "level": lvl + 1})
+
+    def _auto_upgrade_skills(self, hero: Hero) -> None:
+        """自动加点：主一副二有大点大（规则 Agent / 敌方 AI 用）。"""
+        while hero.skill_points > 0:
+            upgraded = False
+            # 大招：等级达 5/10/15 时升
+            for sk, threshold in (("ultimate", lambda: hero.level >= 5 * hero.skill_levels.get("ultimate", 1)),
+                                  ("skill1", lambda: True),
+                                  ("skill2", lambda: True)):
+                cfg = hero.config["skills"][sk]
+                lvl = hero.skill_levels.get(sk, 0)
+                if lvl < cfg["max_level"] and threshold():
+                    hero.skill_points -= 1
+                    hero.skill_levels[sk] = lvl + 1
+                    upgraded = True
+                    break
+            if not upgraded:
+                break
+
     def _recalc_stats(self, hero: Hero) -> None:
-        """聚合装备属性（含打野刀层数）。"""
+        """聚合装备属性（含打野刀层数、唯一被动数值）。"""
         s: dict[str, float] = {}
+        unique_seen: set[str] = set()
         for iid in hero.inventory:
-            for k, v in self.items_cfg[iid].get("stats", {}).items():
+            item = self.items_cfg[iid]
+            for k, v in item.get("stats", {}).items():
                 s[k] = s.get(k, 0.0) + v
+            # 唯一被动数值（同名只生效一次）
+            for p in item.get("passives", []):
+                pid = p["id"]
+                if pid in unique_seen or pid not in \
+                        ("cut", "endless", "hunt", "reward"):
+                    continue
+                unique_seen.add(pid)
+                if pid == "cut":  # 暗影战斧切割：穿透随等级 90~180
+                    lvl = min(15, hero.level)
+                    s["armor_pen_flat"] = s.get("armor_pen_flat", 0.0) + \
+                        p["armor_pen_flat"][0] + (p["armor_pen_flat"][1]
+                                                  - p["armor_pen_flat"][0]) * (lvl - 1) / 14
+                elif pid == "endless":  # 无尽：+20% 暴击效果，每 2% 暴击再 +1%
+                    bonus = p["crit_dmg_bonus"] + min(p["max_bonus"],
+                                                      s.get("crit_rate", 0.0) * p["crit_rate_to_bonus_ratio"])
+                    s["crit_dmg_bonus"] = s.get("crit_dmg_bonus", 0.0) + bonus
         # 打野刀层数加成
         has_jungle = any(self.items_cfg[i].get("category") == "jungle"
                          for i in hero.inventory)
@@ -234,6 +330,7 @@ class GameEngine:
         hero.bonus_ad = s.get("attack", 0.0)
         hero.attack_speed = min(2.0, s.get("attack_speed", 0.0))
         hero.crit_rate = min(1.0, s.get("crit_rate", 0.0))
+        hero.crit_dmg = 2.0 + s.get("crit_dmg_bonus", 0.0)
         hero.cdr = min(0.40, s.get("cdr", 0.0))
         hero.lifesteal = min(1.0, s.get("lifesteal", 0.0))
         hero.spell_lifesteal = min(0.78, s.get("spell_lifesteal", 0.0))
@@ -261,6 +358,11 @@ class GameEngine:
             h.attack_cd = max(0.0, h.attack_cd - dt)
             h.smite_cd = max(0.0, h.smite_cd - dt)
             h.flash_cd = max(0.0, h.flash_cd - dt)
+            h.execute_cd = max(0.0, h.execute_cd - dt)
+            h.spellblade_cd = max(0.0, h.spellblade_cd - dt)
+            h.spellblade_buff = max(0.0, h.spellblade_buff - dt)
+            h.guard_save_cd = max(0.0, h.guard_save_cd - dt)
+            h.guard_immune = max(0.0, h.guard_immune - dt)
             # 技能冷却
             for sk, st_ in h.skill_state.items():
                 st_["cd"] = max(0.0, st_.get("cd", 0.0) - dt)
@@ -303,6 +405,15 @@ class GameEngine:
                 h.hp = min(h.max_hp, h.hp + b["hp_regen"] * dt)
                 h.mana = min(h.max_mana, h.mana + b["mana_regen"] * dt)
                 self.economy.passive_income(h, dt)
+                # 升级检测 → 技能点 + 属性重算（装备穿透随等级）
+                lvl_before = h.level
+                self.economy.check_level_up(h)
+                if h.level > lvl_before:
+                    h.skill_points += 1
+                    self._auto_upgrade_skills(h)
+                    self._recalc_stats(h)
+                    self.state.push_event({"type": "level_up",
+                                           "hero": h.hero_id, "level": h.level})
             else:
                 h.respawn_timer -= dt
                 if h.respawn_timer <= 0:
@@ -310,6 +421,18 @@ class GameEngine:
             self._update_last_seen(h)
 
     def _respawn(self, hero: Hero) -> None:
+        # 复活甲：原地复活
+        if hero._revive_in_place:
+            hero._revive_in_place = False
+            hero.alive = True
+            hero.hp = min(hero._revive_hp, hero.max_hp)
+            hero.mana = hero.max_mana
+            hero.control.clear()
+            hero.pending_ult = None
+            hero.immune_to_control = False
+            hero.damage_reduction = 0.0
+            self.state.push_event({"type": "revive", "hero": hero.hero_id})
+            return
         base = next(b for b in self.state.bases if b.team == hero.team)
         hero.alive = True
         hero.hp = hero.max_hp
@@ -479,7 +602,16 @@ class GameEngine:
             self.state.push_event({"type": "monster_kill", "camp": victim.camp_id,
                                    "killer": killer.hero_id})
         elif isinstance(victim, Minion):
+            # 打野刀时间窗：4 分钟前吃线只拿 50% 金币经验
+            gold_mult = 1.0
+            has_jungle = any(self.items_cfg[i].get("category") == "jungle"
+                             for i in killer.inventory)
+            if has_jungle and self.state.game_time < 240.0:
+                gold_mult = 0.5
+            gold0, xp0 = killer.gold, killer.xp
             self.economy.grant_kill(killer, "minion")
+            killer.gold -= (killer.gold - gold0) * (1.0 - gold_mult)
+            killer.xp -= (killer.xp - xp0) * (1.0 - gold_mult)
             self.state.push_event({"type": "minion_kill",
                                    "killer": killer.hero_id})
         elif isinstance(victim, Tower):
@@ -488,7 +620,35 @@ class GameEngine:
             self._on_base_destroyed(victim, killer)
 
     def _on_hero_death(self, victim: Hero, killer: Hero | None) -> None:
+        # 名刀·司命：致命伤时免死 1s
+        guard = self.combat._has_passive(victim, "last_word")
+        if guard and victim.guard_save_cd <= 0 and victim.alive:
+            victim.guard_save_cd = guard["cooldown"]
+            victim.guard_immune = guard["immune_duration"]
+            victim.hp = max(victim.hp, 1.0)  # 免死保 1 血
+            victim.alive = True
+            self.state.push_event({"type": "guard_save", "hero": victim.hero_id})
+            return
+        # 复活甲：死亡 2s 后原地复活
+        if victim.revive_charges > 0:
+            victim.revive_charges -= 1
+            rebirth = self.combat._has_passive(victim, "rebirth")
+            lvl = min(15, victim.level)
+            hp = rebirth["revive_hp"][0] + (rebirth["revive_hp"][1]
+                                            - rebirth["revive_hp"][0]) * (lvl - 1) / 14
+            victim.deaths += 1
+            victim.alive = False
+            victim.respawn_timer = rebirth["revive_delay"]
+            victim._revive_in_place = True
+            victim._revive_hp = hp
+            if killer is not None and killer.team != victim.team:
+                self.economy.grant_kill(killer, "hero")
+            self.state.push_event({"type": "revive_scheduled",
+                                   "hero": victim.hero_id,
+                                   "charges_left": victim.revive_charges})
+            return
         victim.deaths += 1
+        victim.alive = False
         victim.respawn_timer = self.economy.respawn_time(victim)
         if killer is not None and killer.team != victim.team:
             self.economy.grant_kill(killer, "hero")

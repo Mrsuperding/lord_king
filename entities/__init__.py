@@ -135,9 +135,21 @@ class Hero(Combatant):
     # ---- 召唤师技能冷却 ----
     smite_cd: float = 0.0
     flash_cd: float = 0.0
+    execute_cd: float = 0.0
+    # ---- 技能加点 ----
+    skill_points: int = 0
     # ---- 装备 ----
     inventory: list[str] = field(default_factory=list)
     jungle_stacks: int = 0
+    # 装备主动/被动状态
+    spellblade_cd: float = 0.0        # 宗师强击 CD
+    spellblade_buff: float = 0.0      # 宗师强击剩余时间（>0 下次普攻强化）
+    guard_save_cd: float = 0.0        # 名刀暗幕 CD
+    guard_immune: float = 0.0         # 名刀免死免伤剩余时间
+    revive_charges: int = 0           # 复活甲剩余次数
+    # 复活甲原地复活标记（引擎内部使用）
+    _revive_in_place: bool = False
+    _revive_hp: float = 0.0
     # ---- 其他 ----
     buffs: dict[str, tuple[float, float]] = field(default_factory=dict)
     last_seen: dict[str, dict[str, float]] = field(default_factory=dict)

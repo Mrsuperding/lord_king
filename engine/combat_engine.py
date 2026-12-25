@@ -15,10 +15,39 @@ from engine.damage_pipeline import compute_damage, skill_damage
 
 
 class CombatEngine:
-    def __init__(self, rules: dict[str, Any], rng=None):
+    def __init__(self, rules: dict[str, Any], rng=None, items_cfg: dict | None = None,
+                 summoners_cfg: dict | None = None):
         self.rules = rules
+        self.items_cfg = items_cfg or {}
+        self.summoners_cfg = summoners_cfg or {}
+        self._game_time = 0.0  # 由引擎每帧同步
         import random
         self.rng = rng or random.Random()
+
+    # ---------- 装备被动查询 ----------
+    def _has_passive(self, hero: Hero, pid: str) -> dict | None:
+        """返回英雄身上指定唯一被动的配置（同名唯一只生效一个）。"""
+        seen: set[str] = set()
+        for iid in hero.inventory:
+            item = self.items_cfg.get(iid)
+            if not item:
+                continue
+            for p in item.get("passives", []):
+                if p["id"] == pid and pid not in seen:
+                    seen.add(pid)
+                    return p
+        return None
+
+    def _monster_amp(self, hero: Hero) -> float:
+        p = self._has_passive(hero, "hunt")
+        return p["monster_damage_amp"] if p else 0.0
+
+    def _breaker_amp(self, hero: Hero, target: Any) -> float:
+        """破军：对生命低于 50% 的敌人 +30% 伤害。"""
+        p = self._has_passive(hero, "breaker")
+        if p and target.hp / target.max_hp < p["low_hp_threshold"]:
+            return p["low_hp_amp"]
+        return 0.0
 
     # ---------- 技能可用性 ----------
     def can_cast(self, hero: Hero, skill: str) -> bool:
@@ -59,6 +88,11 @@ class CombatEngine:
         hero.mana -= cfg["mana_cost"]
         events.append({"type": "skill_cast", "hero": hero.hero_id, "skill": skill,
                        "x": hero.x, "y": hero.y})
+        # 宗师强击：放技能后 2s 内下次普攻强化
+        spellblade = self._has_passive(hero, "spellblade")
+        if spellblade and hero.spellblade_cd <= 0:
+            hero.spellblade_buff = spellblade["ms_duration"]
+            hero.spellblade_cd = spellblade["cooldown"]
 
         if skill == "skill1":
             events += self._cast_skill1(hero, target_x, target_y, enemies)
@@ -181,10 +215,10 @@ class CombatEngine:
             hero.damage_reduction = 0.0
         return events
 
-    # ---------- 普攻（含被动/强化普攻） ----------
+    # ---------- 普攻（含被动/强化普攻/装备法球） ----------
     def basic_attack(self, hero: Hero, target: Any,
                      game_time: float) -> list[dict]:
-        """普攻结算：强化普攻横扫 / 被动第 4 下。返回事件。"""
+        """普攻结算：强化普攻横扫 / 被动第 4 下 / 装备法球。返回事件。"""
         events = []
         if not hero.try_attack(target):
             return events
@@ -203,12 +237,40 @@ class CombatEngine:
                 events += self._trigger_passive(hero, target)
             hero.enhanced_basic = None
             return events
-        # 普通普攻
-        dealt = compute_damage(hero, target, hero.effective_attack,
-                               is_basic=True, rng=self.rng)
+        # 普通普攻（含装备法球）
+        raw = hero.effective_attack
+        # 宗师强击：放技能后 2s 内下次普攻额外 0.8×AD
+        spellblade = self._has_passive(hero, "spellblade")
+        if spellblade and hero.spellblade_buff > 0:
+            raw += hero.effective_attack * spellblade["basic_bonus_ratio"]
+            hero.spellblade_buff = 0.0
+        # 末世破败：额外 80~160 + 7% 目标当前生命（对野怪上限 80）
+        ruin = self._has_passive(hero, "ruin")
+        if ruin:
+            lvl = min(15, hero.level)
+            base = ruin["base"][0] + (ruin["base"][1] - ruin["base"][0]) * (lvl - 1) / 14
+            bonus = base + target.hp * ruin["target_current_hp_ratio"]
+            if isinstance(target, Monster):
+                bonus = min(bonus, ruin["monster_cap"])
+            raw += bonus
+        # 打野刀狩猎：对野怪伤害提升；10 分钟前对兵线伤害降低 25%
+        if isinstance(target, Monster):
+            raw *= (1.0 + self._monster_amp(hero))
+        elif isinstance(target, Minion) and self._game_time < 600.0 \
+                and self._has_passive(hero, "hunt"):
+            raw *= 0.75
+        # 破军：目标低血增伤
+        raw *= (1.0 + self._breaker_amp(hero, target))
+        hp_before = target.hp
+        dealt = compute_damage(hero, target, raw, is_basic=True, rng=self.rng)
         events.append({"type": "basic_attack", "target": _id_of(target),
                        "damage": dealt, "killed": not target.alive,
                        "source": hero.hero_id})
+        # 影刃暴风：暴击后加攻速移速
+        storm = self._has_passive(hero, "storm")
+        if storm and hp_before - target.hp > hero.effective_attack * 1.5:
+            hero.attack_speed_buff = (storm["on_crit_attack_speed"],
+                                      storm["duration"])
         hero.basic_attack_count += 1
         if hero.basic_attack_count >= p_cfg["trigger_count"]:
             events += self._trigger_passive(hero, target)
@@ -268,6 +330,33 @@ class CombatEngine:
 
     def can_flash(self, hero: Hero) -> bool:
         return hero.flash_cd <= 0 and hero.alive and not hero.disabled
+
+    def can_execute(self, hero: Hero) -> bool:
+        return hero.execute_cd <= 0 and hero.alive and not hero.disabled
+
+    def execute(self, hero: Hero, target: Any) -> list[dict]:
+        """终结：对英雄造成已损失生命 16% 真实伤害；击杀后 CD -90%。"""
+        events = []
+        if not self.can_execute(hero):
+            events.append({"type": "execute_fail", "hero": hero.hero_id})
+            return events
+        if not isinstance(target, Hero) or not target.alive:
+            events.append({"type": "execute_fail", "hero": hero.hero_id,
+                           "reason": "invalid_target"})
+            return events
+        cfg = self.summoners_cfg.get("execute", {})
+        hero.execute_cd = cfg.get("cooldown", 60.0)
+        missing = target.max_hp - target.hp
+        dmg = missing * cfg.get("missing_hp_ratio", 0.16)
+        dealt = compute_damage(hero, target, dmg, damage_type="true",
+                               rng=self.rng)
+        killed = not target.alive
+        if killed:
+            hero.execute_cd *= (1.0 - cfg.get("kill_cd_reduction", 0.9))
+        events.append({"type": "execute", "hero": hero.hero_id,
+                       "target": _id_of(target), "damage": dealt,
+                       "killed": killed})
+        return events
 
     def flash(self, hero: Hero, tx: float, ty: float) -> list[dict]:
         """闪现：向目标方向位移固定距离。"""

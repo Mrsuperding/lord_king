@@ -73,6 +73,8 @@ class MobaEnv(gym.Env):
             act["target"] = self._skill_target(hero, eng)
         if act.get("type") == "buy" and act.get("item") is None:
             act["item"] = self._next_buy_item(hero)
+        if act.get("type") == "upgrade_skill" and act.get("skill") is None:
+            act["skill"] = self._next_upgrade_skill(hero)
 
         # 敌方 AI 动作
         enemy_action = None
@@ -140,6 +142,14 @@ class MobaEnv(gym.Env):
         for iid in BUILD_ORDER:
             if iid not in hero.inventory:
                 return iid
+        return None
+
+    def _next_upgrade_skill(self, hero) -> str | None:
+        """加点优先级：大招 > 一技能 > 二技能。"""
+        for sk in ("ultimate", "skill1", "skill2"):
+            cfg = hero.config["skills"][sk]
+            if hero.skill_levels.get(sk, 0) < cfg["max_level"]:
+                return sk
         return None
 
     def _skill_target(self, hero, eng) -> tuple[float, float]:
